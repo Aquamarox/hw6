@@ -1,0 +1,131 @@
+name: static-analysis
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install dependencies and analyzers
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install black==26.12.0 flake8==7.5.0 flake8-cognitive-complexity==0.1.0 pyrefly==1.5.3 vulture==2.16 bandit==1.9.4
+          mkdir -p reports
+
+      - name: 1. black
+        id: black
+        run: black --check --diff src 2>&1 | tee reports/1_black.txt
+
+      - name: 2. flake8
+        id: flake8
+        run: flake8 src --extend-ignore=CCR001 2>&1 | tee reports/2_flake8.txt
+
+      - name: 3. flake8-cognitive-complexity
+        id: ccr
+        run: flake8 src --select=CCR001 --max-cognitive-complexity=7 2>&1 | tee reports/3_cognitive.txt
+
+      - name: 4. pyrefly
+        id: pyrefly
+        run: pyrefly check 2>&1 | tee reports/4_pyrefly.txt
+
+      - name: 5. vulture
+        id: vulture
+        run: vulture src vulture_whitelist.py 2>&1 | tee reports/5_vulture.txt
+
+      - name: 6. bandit
+        id: bandit
+        run: bandit -r src 2>&1 | tee reports/6_bandit.txt
+
+      - name: Start test server
+        run: |
+          cd server
+          nohup bash -c 'sleep 3600 | java -jar HomeTask04Java.jar' > ../reports/server.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:7000/ > /dev/null && break
+            sleep 1
+          done
+          curl -sf http://localhost:7000/ > /dev/null || { echo "Server did not start"; exit 1; }
+          # Сервер выдаёт сессии с 0, а тесты ждут ненулевую сессию: расходуем сессию 0
+          curl -sf -X POST http://localhost:7000/register \
+            -H 'Content-Type: application/json' \
+            -d '{"login":"warmup_user","password":"encoded_warmup"}' > /dev/null
+
+      - name: 7. pytest
+        id: pytest
+        env:
+          SERVER_URL: http://localhost:7000
+        run: python -m pytest -v 2>&1 | tee reports/7_pytest.txt
+
+      - name: 8. vulture (src + tests)
+        id: vulture_tests
+        run: vulture src tests vulture_whitelist.py 2>&1 | tee reports/8_vulture_tests.txt
+
+      - name: 9. bandit (tests)
+        id: bandit_tests
+        run: bandit -r tests -c bandit-tests.yaml 2>&1 | tee reports/9_bandit_tests.txt
+
+      - name: Build markdown report
+        if: always()
+        env:
+          R_BLACK: ${{ steps.black.outcome }}
+          R_FLAKE8: ${{ steps.flake8.outcome }}
+          R_CCR: ${{ steps.ccr.outcome }}
+          R_PYREFLY: ${{ steps.pyrefly.outcome }}
+          R_VULTURE: ${{ steps.vulture.outcome }}
+          R_BANDIT: ${{ steps.bandit.outcome }}
+          R_PYTEST: ${{ steps.pytest.outcome }}
+          R_VULTURE_T: ${{ steps.vulture_tests.outcome }}
+          R_BANDIT_T: ${{ steps.bandit_tests.outcome }}
+        run: |
+          mkdir -p reports
+          {
+            echo "# Отчёт статического анализа"
+            echo
+            echo "Коммит: \`${GITHUB_SHA}\`"
+            echo
+            echo "| № | Проверка | Результат |"
+            echo "|---|----------|-----------|"
+            echo "| 1 | black | ${R_BLACK} |"
+            echo "| 2 | flake8 | ${R_FLAKE8} |"
+            echo "| 3 | flake8-cognitive-complexity | ${R_CCR} |"
+            echo "| 4 | pyrefly | ${R_PYREFLY} |"
+            echo "| 5 | vulture | ${R_VULTURE} |"
+            echo "| 6 | bandit | ${R_BANDIT} |"
+            echo "| 7 | pytest | ${R_PYTEST} |"
+            echo "| 8 | vulture (src + tests) | ${R_VULTURE_T} |"
+            echo "| 9 | bandit (tests) | ${R_BANDIT_T} |"
+            for f in reports/[1-9]_*.txt; do
+              [ -f "$f" ] || continue
+              echo
+              echo "## $(basename "$f" .txt)"
+              echo '```'
+              cat "$f"
+              echo '```'
+            done
+          } > reports/report.md
+          cat reports/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: static-analysis-report
+          path: reports/report.md

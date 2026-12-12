@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.idea/
+reports/
+.pytest_cache/server/accounts.*
+.venv/
